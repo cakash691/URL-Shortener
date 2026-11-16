@@ -1,0 +1,12 @@
+# Build output
+/bin/
+*.test
+coverage.out
+
+# Local settings (may hold secrets later)
+.env
+
+# Editors and OS files
+.DS_Store
+.idea/
+.vscode/
