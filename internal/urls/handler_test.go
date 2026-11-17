@@ -1,93 +1,23 @@
 package urls_test
 
-// Integration tests: the real HTTP handlers, service and SQL against a real
-// Postgres. They use a separate database (shortener_test, created if missing)
-// and are skipped when Postgres isn't running or with `go test -short`.
+// Integration tests: the real HTTP handlers, service, SQL and Redis code
+// against a real Postgres and Redis. Setup lives in helpers_test.go.
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
-	"log/slog"
+	"net"
 	"net/http"
-	"net/http/httptest"
-	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
-
 	"github.com/cakash691/url-shortener/internal/db"
+	"github.com/cakash691/url-shortener/internal/ratelimit"
 	"github.com/cakash691/url-shortener/internal/urls"
-	"github.com/cakash691/url-shortener/migrations"
 )
-
-const defaultTestDatabaseURL = "postgres://shortener:shortener@localhost:5432/shortener_test?sslmode=disable"
-
-// newTestServer returns a server over a freshly emptied urls table, so
-// every test starts from id 1.
-func newTestServer(t *testing.T) (*httptest.Server, *pgxpool.Pool) {
-	t.Helper()
-	if testing.Short() {
-		t.Skip("integration test; skipped with -short")
-	}
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		dsn = defaultTestDatabaseURL
-	}
-	if err := ensureDatabase(t.Context(), dsn); err != nil {
-		t.Skipf("Postgres not reachable, skipping integration test (start it with `make up`): %v", err)
-	}
-
-	pool, err := pgxpool.New(t.Context(), dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-
-	quiet := slog.New(slog.DiscardHandler)
-	if err := db.Migrate(t.Context(), pool, migrations.FS, quiet); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.Exec(t.Context(), "TRUNCATE urls RESTART IDENTITY"); err != nil {
-		t.Fatal(err)
-	}
-
-	svc := urls.NewService(urls.NewPostgresRepository(pool), "short.test")
-	mux := http.NewServeMux()
-	urls.NewHandler(svc, "http://short.test", quiet).Register(mux)
-	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
-	return srv, pool
-}
-
-// ensureDatabase creates the test database if it doesn't exist yet.
-func ensureDatabase(ctx context.Context, dsn string) error {
-	cfg, err := pgx.ParseConfig(dsn)
-	if err != nil {
-		return err
-	}
-	name := cfg.Database
-	cfg.Database = "postgres" // the maintenance database every server has
-	cfg.ConnectTimeout = 2 * time.Second
-	conn, err := pgx.ConnectConfig(ctx, cfg)
-	if err != nil {
-		return err
-	}
-	defer conn.Close(ctx)
-
-	var exists bool
-	if err := conn.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)", name).Scan(&exists); err != nil {
-		return err
-	}
-	if !exists {
-		_, err = conn.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize())
-	}
-	return err
-}
 
 // result decodes both success and error responses.
 type result struct {
@@ -103,26 +33,26 @@ type result struct {
 
 // shorten POSTs body and decodes the reply. It returns an error instead of
 // failing the test so it can run in other goroutines.
-func shorten(base, body string) (int, result, error) {
+func shorten(base, body string) (*http.Response, result, error) {
 	resp, err := http.Post(base+"/api/v1/urls", "application/json", strings.NewReader(body))
 	if err != nil {
-		return 0, result{}, err
+		return nil, result{}, err
 	}
 	defer resp.Body.Close()
 	var r result
 	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
-		return resp.StatusCode, result{}, fmt.Errorf("decoding response: %w", err)
+		return resp, result{}, fmt.Errorf("decoding response: %w", err)
 	}
-	return resp.StatusCode, r, nil
+	return resp, r, nil
 }
 
 func mustShorten(t *testing.T, base, body string) (int, result) {
 	t.Helper()
-	status, r, err := shorten(base, body)
+	resp, r, err := shorten(base, body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return status, r
+	return resp.StatusCode, r
 }
 
 // noFollow is a client that returns redirects instead of following them.
@@ -130,8 +60,19 @@ var noFollow = &http.Client{
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
+// get fetches path without following redirects.
+func get(t *testing.T, base, path string) *http.Response {
+	t.Helper()
+	resp, err := noFollow.Get(base + path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	return resp
+}
+
 func TestShortenThenRedirect(t *testing.T) {
-	srv, _ := newTestServer(t)
+	srv, _ := newTestServer(t, nil, nil)
 	long := "https://example.com/some/very/long/path?utm_source=newsletter&id=42"
 
 	status, r := mustShorten(t, srv.URL, `{"long_url": "`+long+`"}`)
@@ -145,21 +86,20 @@ func TestShortenThenRedirect(t *testing.T) {
 		t.Error("created_at is missing")
 	}
 
-	resp, err := noFollow.Get(srv.URL + "/" + r.Key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
+	resp := get(t, srv.URL, "/"+r.Key)
 	if resp.StatusCode != http.StatusFound {
 		t.Errorf("redirect status = %d, want 302", resp.StatusCode)
 	}
 	if got := resp.Header.Get("Location"); got != long {
 		t.Errorf("Location = %q, want %q", got, long)
 	}
+	if got := resp.Header.Get("X-Cache"); got != "BYPASS" {
+		t.Errorf("X-Cache = %q without a cache, want BYPASS", got)
+	}
 }
 
 func TestShortenSameURLTwice(t *testing.T) {
-	srv, _ := newTestServer(t)
+	srv, _ := newTestServer(t, nil, nil)
 	body := `{"long_url": "https://example.com/same"}`
 
 	status1, first := mustShorten(t, srv.URL, body)
@@ -176,7 +116,7 @@ func TestShortenSameURLTwice(t *testing.T) {
 // URL. The unique md5 index must leave exactly one row, and every request
 // must get that row's key.
 func TestConcurrentShortenSameURL(t *testing.T) {
-	srv, pool := newTestServer(t)
+	srv, pool := newTestServer(t, nil, nil)
 	const n = 25
 	body := `{"long_url": "https://example.com/everyone-at-once"}`
 
@@ -190,13 +130,13 @@ func TestConcurrentShortenSameURL(t *testing.T) {
 	for range n {
 		wg.Go(func() {
 			<-start // release all goroutines together
-			status, r, err := shorten(srv.URL, body)
+			resp, r, err := shorten(srv.URL, body)
 			if err != nil {
 				t.Error(err)
 				return
 			}
 			mu.Lock()
-			statuses[status]++
+			statuses[resp.StatusCode]++
 			keys[r.Key]++
 			mu.Unlock()
 		})
@@ -220,7 +160,7 @@ func TestConcurrentShortenSameURL(t *testing.T) {
 }
 
 func TestShortenRejectsBadRequests(t *testing.T) {
-	srv, _ := newTestServer(t)
+	srv, _ := newTestServer(t, nil, nil)
 	tests := []struct {
 		name, body string
 		wantStatus int
@@ -248,7 +188,7 @@ func TestShortenRejectsBadRequests(t *testing.T) {
 }
 
 func TestLookupAndNotFound(t *testing.T) {
-	srv, _ := newTestServer(t)
+	srv, _ := newTestServer(t, nil, nil)
 	_, created := mustShorten(t, srv.URL, `{"long_url": "https://example.com/details"}`)
 
 	resp, err := http.Get(srv.URL + "/api/v1/urls/" + created.Key)
@@ -265,13 +205,141 @@ func TestLookupAndNotFound(t *testing.T) {
 	}
 
 	for _, path := range []string{"/zzzzzz", "/bad.key", "/api/v1/urls/zzzzzz"} {
-		resp, err := noFollow.Get(srv.URL + path)
+		if resp := get(t, srv.URL, path); resp.StatusCode != http.StatusNotFound {
+			t.Errorf("GET %s = %d, want 404", path, resp.StatusCode)
+		}
+	}
+}
+
+// ---- Caching ----
+
+func TestRedirectCaching(t *testing.T) {
+	rdb := newTestRedis(t)
+	srv, _ := newTestServer(t, urls.NewRedisCache(rdb, time.Hour), nil)
+	_, created := mustShorten(t, srv.URL, `{"long_url": "https://example.com/popular"}`)
+
+	steps := []struct {
+		path       string
+		wantStatus int
+		wantCache  string
+	}{
+		{"/" + created.Key, 302, "MISS"},            // first click: read from Postgres, then cached
+		{"/" + created.Key, 302, "HIT"},             // repeat click: served by Redis
+		{"/api/v1/urls/" + created.Key, 200, "HIT"}, // the JSON lookup shares the cache
+		{"/zzzz", 404, "MISS"},                      // unknown key: Postgres says no, which is cached too
+		{"/zzzz", 404, "HIT"},                       // ...so repeats don't reach Postgres
+	}
+	for _, s := range steps {
+		resp := get(t, srv.URL, s.path)
+		if resp.StatusCode != s.wantStatus || resp.Header.Get("X-Cache") != s.wantCache {
+			t.Errorf("GET %s = %d X-Cache %q, want %d %q",
+				s.path, resp.StatusCode, resp.Header.Get("X-Cache"), s.wantStatus, s.wantCache)
+		}
+	}
+}
+
+// TestCreatingAKeyClearsCachedNotFound requests a key before it exists,
+// which caches "not found", then creates it. The link must work at once.
+func TestCreatingAKeyClearsCachedNotFound(t *testing.T) {
+	rdb := newTestRedis(t)
+	srv, _ := newTestServer(t, urls.NewRedisCache(rdb, time.Hour), nil)
+
+	get(t, srv.URL, "/2") // caches "not found" for key 2
+	if resp := get(t, srv.URL, "/2"); resp.Header.Get("X-Cache") != "HIT" {
+		t.Fatalf("not-found for /2 wasn't cached (X-Cache %q)", resp.Header.Get("X-Cache"))
+	}
+
+	mustShorten(t, srv.URL, `{"long_url": "https://example.com/one"}`)
+	_, second := mustShorten(t, srv.URL, `{"long_url": "https://example.com/two"}`)
+	if second.Key != "2" {
+		t.Fatalf("second link got key %q, want 2", second.Key)
+	}
+	resp := get(t, srv.URL, "/2")
+	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != "https://example.com/two" {
+		t.Errorf("GET /2 after creating it = %d → %q, want 302 to the new link",
+			resp.StatusCode, resp.Header.Get("Location"))
+	}
+}
+
+// ---- Rate limiting ----
+
+func TestShortenIsRateLimited(t *testing.T) {
+	rdb := newTestRedis(t)
+	limiter := ratelimit.NewRedisLimiter(rdb, uniqueName(t), 3, 1) // burst 3, then 1 per minute
+	srv, _ := newTestServer(t, nil, ratelimit.Middleware(limiter, quietLog))
+
+	wantStatus := []int{201, 201, 201, 429, 429}
+	wantRemaining := []string{"2", "1", "0", "0", "0"}
+	for i := range wantStatus {
+		body := fmt.Sprintf(`{"long_url": "https://example.com/%d"}`, i)
+		resp, r, err := shorten(srv.URL, body)
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusNotFound {
-			t.Errorf("GET %s = %d, want 404", path, resp.StatusCode)
+		if resp.StatusCode != wantStatus[i] {
+			t.Errorf("request %d: status %d, want %d", i+1, resp.StatusCode, wantStatus[i])
+		}
+		if got := resp.Header.Get("X-RateLimit-Remaining"); got != wantRemaining[i] {
+			t.Errorf("request %d: X-RateLimit-Remaining %q, want %q", i+1, got, wantRemaining[i])
+		}
+		if got := resp.Header.Get("X-RateLimit-Limit"); got != "3" {
+			t.Errorf("request %d: X-RateLimit-Limit %q, want 3", i+1, got)
+		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			secs, err := strconv.Atoi(resp.Header.Get("Retry-After"))
+			if err != nil || secs < 1 || secs > 60 {
+				t.Errorf("request %d: Retry-After %q, want 1 to 60 seconds", i+1, resp.Header.Get("Retry-After"))
+			}
+			if r.Error.Code != "rate_limited" {
+				t.Errorf("request %d: error code %q, want rate_limited", i+1, r.Error.Code)
+			}
+		}
+	}
+
+	// Redirects aren't rate limited: only creating links is.
+	for range 5 {
+		if resp := get(t, srv.URL, "/1"); resp.StatusCode != http.StatusFound {
+			t.Fatalf("redirect = %d, want 302; the limit must apply only to POST", resp.StatusCode)
+		}
+	}
+}
+
+// ---- Redis outage ----
+
+// TestServesWhileRedisIsDown wires the cache and the rate limiter to a Redis
+// that isn't there. Creating and following links must still work.
+func TestServesWhileRedisIsDown(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddr := ln.Addr().String()
+	ln.Close() // nothing listens there now
+
+	rdb, err := db.NewRedis(t.Context(), "redis://"+deadAddr, quietLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { rdb.Close() })
+	limiter := ratelimit.NewRedisLimiter(rdb, uniqueName(t), 1, 1)
+	srv, _ := newTestServer(t, urls.NewRedisCache(rdb, time.Hour), ratelimit.Middleware(limiter, quietLog))
+
+	for i := range 5 { // more than the burst of 1: the limiter must let them all through
+		resp, r, err := shorten(srv.URL, fmt.Sprintf(`{"long_url": "https://example.com/%d"}`, i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("shorten %d = %d %+v, want 201 while Redis is down", i+1, resp.StatusCode, r)
+		}
+		if h := resp.Header.Get("X-RateLimit-Remaining"); h != "" {
+			t.Errorf("shorten %d: X-RateLimit-Remaining = %q; a limiter that can't check shouldn't report", i+1, h)
+		}
+	}
+	for range 3 {
+		resp := get(t, srv.URL, "/1")
+		if resp.StatusCode != http.StatusFound || resp.Header.Get("X-Cache") != "BYPASS" {
+			t.Errorf("redirect = %d X-Cache %q, want 302 BYPASS", resp.StatusCode, resp.Header.Get("X-Cache"))
 		}
 	}
 }

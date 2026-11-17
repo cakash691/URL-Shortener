@@ -7,18 +7,23 @@ import (
 	"time"
 )
 
-// Logger logs one line per request with its method, path, status and duration.
+// Logger logs one line per request with its method, path, status and
+// duration, plus the X-Cache result when the response has one.
 func Logger(log *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
-		log.Info("request",
+		attrs := []any{
 			"method", r.Method,
 			"path", r.URL.Path,
 			"status", rec.status,
 			"duration", time.Since(start).Round(time.Microsecond),
-		)
+		}
+		if c := rec.Header().Get("X-Cache"); c != "" {
+			attrs = append(attrs, "cache", c)
+		}
+		log.Info("request", attrs...)
 	})
 }
 

@@ -1,6 +1,7 @@
 package urls
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -27,8 +28,16 @@ func NewHandler(svc *Service, baseURL string, log *slog.Logger) *Handler {
 // Register adds the routes to mux. Go's router always picks the most
 // specific matching pattern, so a literal route like GET /healthz wins
 // over GET /{key} regardless of registration order.
-func (h *Handler) Register(mux *http.ServeMux) {
-	mux.HandleFunc("POST /api/v1/urls", h.shorten)
+//
+// limit, if not nil, wraps the shorten endpoint, typically with rate
+// limiting. It's the only route that writes to the database, so it's the
+// one worth protecting from floods.
+func (h *Handler) Register(mux *http.ServeMux, limit func(http.Handler) http.Handler) {
+	var shorten http.Handler = http.HandlerFunc(h.shorten)
+	if limit != nil {
+		shorten = limit(shorten)
+	}
+	mux.Handle("POST /api/v1/urls", shorten)
 	mux.HandleFunc("GET /api/v1/urls/{key}", h.lookup)
 	mux.HandleFunc("GET /{key}", h.redirect)
 }
@@ -101,14 +110,20 @@ func (h *Handler) lookup(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, h.response(u))
 }
 
-// resolve looks up the {key} path value and writes the error response
-// itself when it fails.
+// resolve looks up the {key} path value, reports in the X-Cache header where
+// the answer came from (HIT, MISS or BYPASS), and writes the error response
+// itself when the lookup fails.
 func (h *Handler) resolve(w http.ResponseWriter, r *http.Request) (URL, bool) {
-	u, err := h.svc.Resolve(r.Context(), r.PathValue("key"))
+	u, status, err := h.svc.Resolve(r.Context(), r.PathValue("key"))
+	if status != "" {
+		w.Header().Set("X-Cache", string(status))
+	}
 	switch {
 	case errors.Is(err, ErrNotFound):
 		httpx.WriteError(w, http.StatusNotFound, "not_found", "short link not found")
 		return URL{}, false
+	case errors.Is(err, context.Canceled):
+		return URL{}, false // the client went away; there's no one to answer
 	case err != nil:
 		h.internalError(w, r, err)
 		return URL{}, false

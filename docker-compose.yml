@@ -1,5 +1,4 @@
 # Local infrastructure: `make up` starts it, `make down` stops it.
-# Redis joins in Milestone B (cache and rate limiter).
 name: url-shortener
 
 services:
@@ -15,6 +14,29 @@ services:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U shortener -d shortener"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  # Cache and rate-limit store. Everything in it can be rebuilt (links from
+  # Postgres, buckets from scratch), so it keeps nothing on disk. When it
+  # reaches its memory limit, it evicts the least recently used keys.
+  redis:
+    image: redis:8-alpine
+    command:
+      - redis-server
+      - --save
+      - "" # no snapshots to disk
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 128mb
+      - --maxmemory-policy
+      - allkeys-lru
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
       interval: 2s
       timeout: 3s
       retries: 15

@@ -1,4 +1,5 @@
-// Package db opens the Postgres connection pool and applies schema migrations.
+// Package db connects to the service's data stores: Postgres (the source of
+// truth, with its schema migrations) and Redis (optional: cache and rate limits).
 package db
 
 import (

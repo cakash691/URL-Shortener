@@ -1,6 +1,7 @@
 // Command server runs the URL shortener's HTTP API.
 //
-// Startup: load config → connect to Postgres → apply migrations → serve.
+// Startup: load config → connect to Postgres → apply migrations → connect to
+// Redis (optional) → serve.
 // Ctrl+C or SIGTERM starts a graceful shutdown that lets in-flight requests
 // finish; a second Ctrl+C quits immediately.
 package main
@@ -17,10 +18,12 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/cakash691/url-shortener/internal/config"
 	"github.com/cakash691/url-shortener/internal/db"
 	"github.com/cakash691/url-shortener/internal/httpx"
+	"github.com/cakash691/url-shortener/internal/ratelimit"
 	"github.com/cakash691/url-shortener/internal/urls"
 	"github.com/cakash691/url-shortener/migrations"
 )
@@ -53,10 +56,31 @@ func run() error {
 		return fmt.Errorf("migrate: %w", err)
 	}
 
-	svc := urls.NewService(urls.NewPostgresRepository(pool), cfg.BaseHost)
+	// Redis backs both the cache and the rate limiter, and is optional: if it
+	// goes down, the server keeps working without them.
+	var rdb *redis.Client
+	if cfg.CacheEnabled || cfg.RateLimitEnabled {
+		rdb, err = db.NewRedis(ctx, cfg.RedisURL, log)
+		if err != nil {
+			return err
+		}
+		defer rdb.Close()
+	}
+
+	var cache urls.Cache // stays nil, meaning no caching, unless enabled
+	if cfg.CacheEnabled {
+		cache = urls.NewRedisCache(rdb, cfg.CacheTTL)
+	}
+	var limit func(http.Handler) http.Handler // stays nil, meaning no rate limit, unless enabled
+	if cfg.RateLimitEnabled {
+		limiter := ratelimit.NewRedisLimiter(rdb, "shorten", cfg.RateLimitBurst, cfg.RateLimitPerMinute)
+		limit = ratelimit.Middleware(limiter, log)
+	}
+
+	svc := urls.NewService(urls.NewPostgresRepository(pool), cache, cfg.BaseHost, log)
 	mux := http.NewServeMux()
-	urls.NewHandler(svc, cfg.BaseURL, log).Register(mux)
-	mux.HandleFunc("GET /healthz", health(pool))
+	urls.NewHandler(svc, cfg.BaseURL, log).Register(mux, limit)
+	mux.HandleFunc("GET /healthz", health(pool, rdb))
 	mux.HandleFunc("GET /{$}", index) // exactly "/"
 
 	srv := &http.Server{
@@ -71,7 +95,12 @@ func run() error {
 
 	serveErr := make(chan error, 1)
 	go func() {
-		log.Info("listening", "addr", srv.Addr, "base_url", cfg.BaseURL)
+		rateLimit := "off"
+		if cfg.RateLimitEnabled {
+			rateLimit = fmt.Sprintf("burst %d, then %g/min per client", cfg.RateLimitBurst, cfg.RateLimitPerMinute)
+		}
+		log.Info("listening", "addr", srv.Addr, "base_url", cfg.BaseURL,
+			"cache", cfg.CacheEnabled, "rate_limit", rateLimit)
 		serveErr <- srv.ListenAndServe()
 	}()
 
@@ -92,16 +121,30 @@ func run() error {
 	return nil
 }
 
-// health reports whether the server can reach Postgres.
-func health(pool *pgxpool.Pool) http.HandlerFunc {
+// health reports whether the server's data stores are reachable. Without
+// Postgres it can't serve anything (503). Without Redis it still serves
+// every request, only slower and unprotected, so that's "degraded", not down:
+// a load balancer should keep sending it traffic.
+func health(pool *pgxpool.Pool, rdb *redis.Client) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
-		if err := pool.Ping(ctx); err != nil {
-			httpx.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable", "database": "down"})
-			return
+
+		body := map[string]string{"status": "ok", "database": "up", "redis": "disabled"}
+		code := http.StatusOK
+		if rdb != nil {
+			body["redis"] = "up"
+			if err := rdb.Ping(ctx).Err(); err != nil {
+				body["redis"] = "down"
+				body["status"] = "degraded"
+			}
 		}
-		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok", "database": "up"})
+		if err := pool.Ping(ctx); err != nil {
+			body["database"] = "down"
+			body["status"] = "unavailable"
+			code = http.StatusServiceUnavailable
+		}
+		httpx.WriteJSON(w, code, body)
 	}
 }
 

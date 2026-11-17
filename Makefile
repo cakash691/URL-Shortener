@@ -6,17 +6,17 @@ export
 
 .DEFAULT_GOAL := help
 
-## up: start Postgres in Docker and wait until it's ready
+## up: start Postgres and Redis in Docker and wait until they're ready
 .PHONY: up
 up:
 	docker compose up -d --wait
 
-## down: stop Postgres (your data is kept)
+## down: stop Postgres and Redis (Postgres data is kept)
 .PHONY: down
 down:
 	docker compose down
 
-## db-reset: delete all data and start a fresh Postgres
+## db-reset: delete all data and start fresh
 .PHONY: db-reset
 db-reset:
 	docker compose down -v
@@ -27,7 +27,12 @@ db-reset:
 psql:
 	docker compose exec postgres psql -U shortener -d shortener
 
-## run: start Postgres if needed, then run the server on :8080
+## redis-cli: open a Redis shell (try KEYS * or MONITOR)
+.PHONY: redis-cli
+redis-cli:
+	docker compose exec redis redis-cli
+
+## run: start Postgres and Redis if needed, then run the server on :8080
 .PHONY: run
 run: up
 	go run ./cmd/server
@@ -37,12 +42,12 @@ run: up
 build:
 	go build -o bin/server ./cmd/server
 
-## test: run all tests, including integration tests against Postgres
+## test: run all tests, including integration tests against Postgres and Redis
 .PHONY: test
 test: up
 	go test ./...
 
-## test-unit: run only the tests that need no database
+## test-unit: run only the tests that need neither Postgres nor Redis
 .PHONY: test-unit
 test-unit:
 	go test -short ./...
